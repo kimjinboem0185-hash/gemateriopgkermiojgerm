@@ -50,7 +50,7 @@ def total_lines_for_pages(pages: int) -> int:
 
 
 def page_line_range(page_no: int) -> tuple[int, int]:
-    """page_no (1-based)의 (시작 줄번호, 해당 쪽 줄 수) 반환"""
+    """page_no (1-based)의 (전체 누적 시작 줄번호, 해당 쪽 줄 수) 반환"""
     if page_no <= 1:
         return 1, FIRST_PAGE_LINES
     start = FIRST_PAGE_LINES + (page_no - 2) * NEXT_PAGE_LINES + 1
@@ -180,7 +180,7 @@ def export_to_docx(payload: dict, filepath: str):
     인쇄용 답안지 양식과 동일한 DOCX 생성:
     - 문항별 1쪽: 상단 6열 표(시험명|시험과목|문형|문항번호|수험번호|이름) + 31줄 답안 칸
     - 문항별 2쪽~: 상단 표 없이 33줄 답안 칸
-    - 우측 바깥 홀수 줄 번호 + 하단 중앙 '1/2' 쪽 번호
+    - 우측 바깥 홀수 줄 번호: 페이지마다 1부터 시작 (1, 3, 5, ...)
     """
     doc = Document()
     for sec in doc.sections:
@@ -268,6 +268,7 @@ def export_to_docx(payload: dict, filepath: str):
 
             for r in range(rows_on_page):
                 global_line_no = start_line + r
+                page_line_no = r + 1  # 매 페이지 1부터 시작
                 row = grid.rows[r]
                 row.height = Pt(row_h_pt)
                 row.height_rule = WD_ROW_HEIGHT_RULE.EXACTLY
@@ -302,8 +303,8 @@ def export_to_docx(payload: dict, filepath: str):
                 np.alignment = WD_ALIGN_PARAGRAPH.LEFT
                 np.paragraph_format.space_before = Pt(0)
                 np.paragraph_format.space_after = Pt(0)
-                if global_line_no % 2 == 1:
-                    nr = np.add_run(str(global_line_no))
+                if page_line_no % 2 == 1:
+                    nr = np.add_run(str(page_line_no))
                     set_run_korean_font(nr, size_pt=6.8, color_rgb=(80, 80, 80))
 
             fp = doc.add_paragraph()
@@ -525,6 +526,7 @@ def build_printable_html(payload: dict) -> str:
             rows_html = []
             for r in range(rows_on_page):
                 global_line_no = start_line + r
+                page_line_no = r + 1  # 매 페이지 1부터 시작
                 arr_idx = global_line_no - 1
                 line_txt = ""
                 aln = "left"
@@ -532,7 +534,7 @@ def build_printable_html(payload: dict) -> str:
                     line_txt, aln = wrapped_rows[arr_idx]
                 if aln not in ("left", "center", "right", "justify"):
                     aln = "left"
-                num_txt = str(global_line_no) if (global_line_no % 2 == 1) else ""
+                num_txt = str(page_line_no) if (page_line_no % 2 == 1) else ""
                 safe_txt = html_lib.escape(line_txt).replace(" ", "&nbsp;") if line_txt else "&nbsp;"
                 rows_html.append(
                     f'<tr style="height:{row_h_mm};">'
@@ -916,7 +918,8 @@ HTML_CODE = r"""<!DOCTYPE html>
     --border: #cfd8e3;
     --text-main: #0f172a;
     --line-h: 32px;
-    --side-gap: 62px; /* 왼쪽 기호바↔답안칸 간격과 오른쪽 끝 여백 동일 */
+    --num-w: 64px;
+    --paper-w: 742px; /* 실제 A4·한 줄 49자 정사이즈 비율 */
   }
 
   * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -1111,7 +1114,7 @@ HTML_CODE = r"""<!DOCTYPE html>
     height: 100%;
   }
 
-  /* 상단바: 폭(높이) 슬림화, 글씨 크기 축소, 수험번호 숫자 굵기 얇게 */
+  /* 상단바: 슬림 폭, 한글 수험번호 굵게 / 숫자 얇게, 타이머 숫자 빨간색 */
   .top-bar {
     height: 40px;
     background: var(--navy);
@@ -1141,41 +1144,46 @@ HTML_CODE = r"""<!DOCTYPE html>
     padding: 0 12px;
     border-radius: 5px;
     background: #fff;
-    color: #dc2626;
-    font-size: 12.5px;
-    font-weight: 700;
+    color: #334155;
+    font-size: 12px;
+    font-weight: 600;
     display: inline-flex;
     align-items: center;
     gap: 5px;
     cursor: pointer;
     font-variant-numeric: tabular-nums;
   }
-  .timer-pill.warn { background: #fef2f2; color: #dc2626; }
-  .timer-pill.danger { background: #fee2e2; color: #b91c1c; }
+  .timer-val {
+    color: #dc2626;
+    font-weight: 800;
+    font-size: 12.5px;
+  }
+  .timer-pill.warn { background: #fef2f2; }
+  .timer-pill.danger { background: #fee2e2; }
 
-  /* 작업 공간: 좌측 사이드바(오른쪽 끝 64px) + 좌우 대칭 62px 간격으로 답안지 폭 최대화 */
+  /* 메인 작업 공간: 실제 시험 화면처럼 중앙 정렬 */
   .workspace {
     flex: 1;
     position: relative;
     overflow-y: auto;
     overflow-x: auto;
-    padding: 14px var(--side-gap) 74px 64px;
+    padding: 14px 48px 74px 72px;
     display: flex;
     justify-content: center;
     align-items: flex-start;
   }
 
-  /* 좌측 사이드 툴바 (left 12px + width 52px = 오른쪽 끝 64px) */
+  /* 좌측 사이드 툴바 (사진 비율에 맞춘 48px 슬림형) */
   .left-sidebar {
     position: fixed;
     left: 12px;
     top: 50px;
     bottom: 54px;
-    width: 52px;
+    width: 48px;
     background: #fff;
     border: 1px solid #d8e0ea;
-    border-radius: 9px;
-    box-shadow: 0 3px 10px rgba(15, 23, 42, 0.06);
+    border-radius: 8px;
+    box-shadow: 0 2px 10px rgba(15, 23, 42, 0.05);
     display: flex;
     flex-direction: column;
     justify-content: space-between;
@@ -1187,29 +1195,29 @@ HTML_CODE = r"""<!DOCTYPE html>
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: 7px;
+    gap: 6px;
     width: 100%;
   }
   .side-btn {
-    width: 40px;
-    height: 38px;
+    width: 36px;
+    height: 36px;
     border: none;
     background: transparent;
-    border-radius: 7px;
+    border-radius: 6px;
     cursor: pointer;
     display: flex;
     align-items: center;
     justify-content: center;
     color: #1e293b;
-    font-size: 14px;
+    font-size: 13px;
     font-weight: 700;
     transition: background 0.12s, color 0.12s;
   }
   .side-btn:hover { background: #f1f5f9; }
   .side-btn.active { background: #eff6ff; color: var(--blue-accent); }
   .side-btn svg {
-    width: 21px;
-    height: 21px;
+    width: 19px;
+    height: 19px;
     stroke: currentColor;
     fill: none;
     stroke-width: 2;
@@ -1218,13 +1226,13 @@ HTML_CODE = r"""<!DOCTYPE html>
   }
 
   .progress-pill {
-    width: 42px;
-    height: 22px;
+    width: 38px;
+    height: 21px;
     border: 1.5px solid #2563eb;
-    border-radius: 5px;
+    border-radius: 4px;
     background: #eff6ff;
     color: #1d4ed8;
-    font-size: 11px;
+    font-size: 10.5px;
     font-weight: 800;
     display: flex;
     align-items: center;
@@ -1235,12 +1243,12 @@ HTML_CODE = r"""<!DOCTYPE html>
   /* 정렬 팝업 */
   #align-popover {
     position: fixed;
-    left: 72px;
-    top: 136px;
-    width: 50px;
+    left: 68px;
+    top: 132px;
+    width: 46px;
     background: #fff;
     border: 1px solid #cbd5e1;
-    border-radius: 8px;
+    border-radius: 7px;
     box-shadow: 0 8px 24px rgba(15, 23, 42, 0.14);
     padding: 6px 0 8px;
     z-index: 95;
@@ -1253,7 +1261,7 @@ HTML_CODE = r"""<!DOCTYPE html>
   .pop-close-x {
     border: none;
     background: none;
-    font-size: 13px;
+    font-size: 12px;
     color: #64748b;
     cursor: pointer;
     padding: 2px 6px;
@@ -1263,12 +1271,12 @@ HTML_CODE = r"""<!DOCTYPE html>
   /* 기호 팝업 */
   #symbol-popover {
     position: fixed;
-    left: 72px;
-    top: 290px;
-    width: 222px;
+    left: 68px;
+    top: 276px;
+    width: 214px;
     background: #fff;
     border: 1px solid #cbd5e1;
-    border-radius: 8px;
+    border-radius: 7px;
     box-shadow: 0 10px 28px rgba(15, 23, 42, 0.15);
     padding: 8px 10px 14px;
     z-index: 95;
@@ -1276,13 +1284,13 @@ HTML_CODE = r"""<!DOCTYPE html>
   }
   #symbol-popover.open { display: block; }
   .sym-pop-head { display: flex; justify-content: flex-end; margin-bottom: 4px; }
-  .symbol-grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 3px; }
+  .symbol-grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 2px; }
   .sym-btn {
-    height: 32px;
+    height: 31px;
     border: none;
     background: transparent;
-    border-radius: 5px;
-    font-size: 15px;
+    border-radius: 4px;
+    font-size: 14.5px;
     font-weight: 600;
     color: #0f172a;
     cursor: pointer;
@@ -1293,20 +1301,20 @@ HTML_CODE = r"""<!DOCTYPE html>
   }
   .sym-btn:hover { background: #eff6ff; color: var(--blue-accent); }
 
-  /* 중앙 답안지: 좌우 대칭 62px 간격 유지하며 가로 폭 최대 확대 */
+  /* 중앙 답안지: 실제 시험 비율(742px 본문) + 시각적 중앙 보정 */
   .sheet-scale-wrap {
-    width: 100%;
     transform-origin: top center;
     transition: transform 0.12s ease-out;
   }
   .sheet-container {
-    width: 100%;
+    width: calc(var(--num-w) + var(--paper-w));
+    margin-right: var(--num-w); /* 줄번호 폭만큼 우측 보정해 답안 종이를 화면 정중앙에 배치 */
     display: flex;
     flex-direction: column;
   }
   .sheet-3col-header {
-    margin-left: var(--side-gap);
-    width: calc(100% - var(--side-gap));
+    margin-left: var(--num-w);
+    width: var(--paper-w);
     display: grid;
     grid-template-columns: 1fr 1fr 1fr;
     border-radius: 6px 6px 0 0;
@@ -1338,17 +1346,17 @@ HTML_CODE = r"""<!DOCTYPE html>
 
   .sheet-body-wrap {
     position: relative;
-    width: 100%;
+    width: calc(var(--num-w) + var(--paper-w));
     cursor: text;
   }
-  .ruled-grid { width: 100%; pointer-events: none; }
+  .ruled-grid { width: calc(var(--num-w) + var(--paper-w)); pointer-events: none; }
   .ruled-row { display: flex; width: 100%; height: var(--line-h); align-items: center; }
   .ruled-row.odd-page .row-paper { background: #ffffff; }
   .ruled-row.even-page .row-paper { background: var(--even-page-bg); }
 
   .row-num {
-    width: var(--side-gap);
-    padding-right: 8px;
+    width: var(--num-w);
+    padding-right: 10px;
     text-align: right;
     font-size: 10.5px;
     color: #64748b;
@@ -1358,7 +1366,7 @@ HTML_CODE = r"""<!DOCTYPE html>
   }
   .row-num.page-label { font-weight: 700; color: #334155; }
   .row-paper {
-    flex: 1;
+    width: var(--paper-w);
     height: 100%;
     border-left: 1px solid #cbd5e1;
     border-right: 1px solid #cbd5e1;
@@ -1368,13 +1376,13 @@ HTML_CODE = r"""<!DOCTYPE html>
   #cbt-editor {
     position: absolute;
     top: 0;
-    left: var(--side-gap);
-    width: calc(100% - var(--side-gap));
+    left: var(--num-w);
+    width: var(--paper-w);
     min-height: var(--line-h);
     height: auto;
-    padding: 0 18px;
+    padding: 0 16px;
     font-family: 'Apple SD Gothic Neo', 'Malgun Gothic', '맑은 고딕', sans-serif;
-    font-size: 15px;
+    font-size: 14.5px;
     line-height: var(--line-h);
     color: #0f172a;
     outline: none;
@@ -1604,7 +1612,10 @@ HTML_CODE = r"""<!DOCTYPE html>
     </div>
     <div id="hdr-center" class="top-center">예행연습 | 연습문제 (-)</div>
     <div class="top-right">
-      <div id="timer-pill" class="timer-pill" title="클릭 시 타이머 일시정지/재개" onclick="toggleTimer()">⏱ 남은 시간 02:00:00</div>
+      <div id="timer-pill" class="timer-pill" title="클릭 시 타이머 일시정지/재개" onclick="toggleTimer()">
+        <span>⏱ 남은 시간</span>
+        <span id="timer-val" class="timer-val">02:00:00</span>
+      </div>
     </div>
   </header>
 
@@ -1761,15 +1772,15 @@ HTML_CODE = r"""<!DOCTYPE html>
     return FIRST_PAGE_LINES + (p - 1) * NEXT_PAGE_LINES;
   }
 
-  function pageForLine(lineNo) {
-    if (lineNo <= FIRST_PAGE_LINES) return 1;
-    return 2 + Math.floor((lineNo - FIRST_PAGE_LINES - 1) / NEXT_PAGE_LINES);
-  }
-
-  function isPageStartLine(lineNo) {
-    if (lineNo === 1) return true;
-    if (lineNo <= FIRST_PAGE_LINES) return false;
-    return ((lineNo - FIRST_PAGE_LINES - 1) % NEXT_PAGE_LINES) === 0;
+  function lineInfoForGlobalRow(r) {
+    if (r <= FIRST_PAGE_LINES) {
+      return { pageNo: 1, lineInPage: r };
+    }
+    const offset = r - FIRST_PAGE_LINES - 1;
+    return {
+      pageNo: 2 + Math.floor(offset / NEXT_PAGE_LINES),
+      lineInPage: (offset % NEXT_PAGE_LINES) + 1
+    };
   }
 
   let state = {
@@ -1982,13 +1993,14 @@ HTML_CODE = r"""<!DOCTYPE html>
     const grid = document.getElementById("ruled-grid");
     let html = "";
     for (let r = 1; r <= totalLines; r++) {
-      const pageNo = pageForLine(r);
-      const isStart = isPageStartLine(r);
+      const { pageNo, lineInPage } = lineInfoForGlobalRow(r);
+      const isStart = (lineInPage === 1);
       const pageToneClass = (pageNo % 2 === 1) ? "odd-page" : "even-page";
 
+      // 매 페이지마다 1부터 시작: 1 (1쪽), 3, 5... / 1 (2쪽), 3, 5...
       let numText = "";
-      if (isStart) numText = `${r} (${pageNo}쪽)`;
-      else if (r % 2 === 1) numText = String(r);
+      if (isStart) numText = `${lineInPage} (${pageNo}쪽)`;
+      else if (lineInPage % 2 === 1) numText = String(lineInPage);
 
       html += `
         <div class="ruled-row ${pageToneClass}">
@@ -2020,15 +2032,16 @@ HTML_CODE = r"""<!DOCTYPE html>
 
   function updateTimerDisplay() {
     const pill = document.getElementById("timer-pill");
+    const valEl = document.getElementById("timer-val");
     if (state.limitMinutes <= 0) {
-      pill.textContent = "⏱ 남은 시간 무제한";
+      valEl.textContent = "무제한";
       pill.classList.remove("warn", "danger");
       return;
     }
     const h = String(Math.floor(state.remainingSec / 3600)).padStart(2, "0");
     const m = String(Math.floor((state.remainingSec % 3600) / 60)).padStart(2, "0");
     const s = String(state.remainingSec % 60).padStart(2, "0");
-    pill.textContent = `⏱ 남은 시간 ${h}:${m}:${s}`;
+    valEl.textContent = `${h}:${m}:${s}`;
     pill.classList.remove("warn", "danger");
     if (state.remainingSec <= 300) pill.classList.add("danger");
     else if (state.remainingSec <= 600) pill.classList.add("warn");
@@ -2052,7 +2065,8 @@ HTML_CODE = r"""<!DOCTYPE html>
     const q = state.questions[state.currentQ];
     const maxLines = totalLinesForPages(q.pages);
     const usedLines = getVisualLineCount();
-    const curPage = usedLines === 0 ? 1 : Math.min(q.pages, pageForLine(usedLines));
+    const curPage = usedLines === 0 ? 1 : Math.min(q.pages, lineInfoForGlobalRow(usedLines).pageNo);
+    const curPageLine = usedLines === 0 ? 0 : lineInfoForGlobalRow(Math.min(usedLines, maxLines)).lineInPage;
     const pct = Math.min(100, Math.round((usedLines / maxLines) * 100));
     const raw = editor.innerText.replace(/\r/g, "");
     const chars = raw.replace(/\n/g, "").length;
@@ -2060,7 +2074,7 @@ HTML_CODE = r"""<!DOCTYPE html>
 
     document.getElementById("progress-pill").textContent = `${pct}%`;
     document.getElementById("bottom-status").textContent =
-      `제${state.currentQ}문: ${usedLines} / ${maxLines}줄 (${curPage}/${q.pages}쪽) · 공백포함 ${chars.toLocaleString()}자 (제외 ${charsNoSpace.toLocaleString()}자) · ${lastAutosaveLabel}`;
+      `제${state.currentQ}문: ${curPage}쪽 ${curPageLine}줄 (총 ${usedLines}/${maxLines}줄) · 공백포함 ${chars.toLocaleString()}자 (제외 ${charsNoSpace.toLocaleString()}자) · ${lastAutosaveLabel}`;
   }
 
   function pushHistory(force = false) {
