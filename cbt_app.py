@@ -25,7 +25,7 @@ IS_MAC = sys.platform == "darwin"
 
 FIRST_PAGE_LINES = 31
 NEXT_PAGE_LINES = 33
-CHARS_PER_LINE_UNITS = 49.0  # 한글 전각 약 49자 (공백·영문·숫자 혼합 시 58~62자 수준)
+CHARS_PER_LINE_UNITS = 49.0  # A4 인쇄 시 한 줄 한글 약 49자 기준
 DEFAULT_DOCX_FONT = "Apple SD Gothic Neo" if IS_MAC else "맑은 고딕"
 
 USER_HOME = os.path.expanduser("~")
@@ -36,6 +36,8 @@ if not os.path.isdir(DEFAULT_DOWNLOADS_DIR):
 CONFIG_PATH = os.path.join(USER_HOME, ".barexam_cbt_config.json")
 RECOVERY_PATH = os.path.join(USER_HOME, ".barexam_cbt_autosave.json")
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if IS_WIN else 0
+
+_CACHED_BROWSER: tuple[str | None, str] | None = None
 
 
 def subproc_extra_kwargs() -> dict:
@@ -314,9 +316,8 @@ def export_to_docx(payload: dict, filepath: str):
     doc.save(filepath)
 
 
-# ================= 크로스플랫폼 PDF 변환 엔진 (Windows + macOS) =================
+# ================= 크로스플랫폼 PDF 변환 엔진 (경로 캐싱 + 고속 변환) =================
 def convert_docx_to_pdf_via_win_word(docx_path: str, pdf_path: str) -> tuple[bool, str]:
-    """Windows MS Word COM으로 .docx 그대로 .pdf 변환"""
     if not IS_WIN:
         return False, "Windows 전용"
 
@@ -335,8 +336,6 @@ try {
 } finally {
     if ($doc -ne $null) { try { $doc.Close($false) } catch {} }
     if ($word -ne $null) { try { $word.Quit($false) } catch {} }
-    [System.GC]::Collect()
-    [System.GC]::WaitForPendingFinalizers()
 }
 """
     env = os.environ.copy()
@@ -349,7 +348,7 @@ try {
             env=env,
             capture_output=True,
             text=True,
-            timeout=30,
+            timeout=25,
             **subproc_extra_kwargs(),
         )
         if proc.returncode == 0 and os.path.exists(pdf_path) and os.path.getsize(pdf_path) > 0:
@@ -360,7 +359,6 @@ try {
 
 
 def convert_docx_to_pdf_via_libreoffice(docx_path: str, pdf_path: str) -> tuple[bool, str]:
-    """macOS / Windows / Linux LibreOffice(soffice)로 .docx 그대로 .pdf 변환"""
     candidates = [
         "/Applications/LibreOffice.app/Contents/MacOS/soffice",
         os.path.expanduser("~/Applications/LibreOffice.app/Contents/MacOS/soffice"),
@@ -377,7 +375,7 @@ def convert_docx_to_pdf_via_libreoffice(docx_path: str, pdf_path: str) -> tuple[
             [soffice, "--headless", "--convert-to", "pdf", "--outdir", tmp_dir, os.path.abspath(docx_path)],
             capture_output=True,
             text=True,
-            timeout=30,
+            timeout=25,
             **subproc_extra_kwargs(),
         )
         expected = os.path.join(tmp_dir, Path(docx_path).stem + ".pdf")
@@ -392,7 +390,6 @@ def convert_docx_to_pdf_via_libreoffice(docx_path: str, pdf_path: str) -> tuple[
 
 
 def convert_docx_to_pdf_via_mac_word(docx_path: str, pdf_path: str) -> tuple[bool, str]:
-    """macOS에 MS Word가 설치된 경우 AppleScript로 .docx → .pdf 변환"""
     if not IS_MAC:
         return False, "macOS 전용"
     if not (
@@ -417,7 +414,7 @@ end run
             ["osascript", "-e", applescript, os.path.abspath(docx_path), os.path.abspath(pdf_path)],
             capture_output=True,
             text=True,
-            timeout=35,
+            timeout=30,
         )
         if proc.returncode == 0 and os.path.exists(pdf_path) and os.path.getsize(pdf_path) > 0:
             return True, ""
@@ -427,7 +424,10 @@ end run
 
 
 def find_headless_browser() -> tuple[str | None, str]:
-    """Windows / macOS 설치된 Chromium 계열 브라우저 탐색 (Chrome, Edge, 웨일, Brave 등)"""
+    global _CACHED_BROWSER
+    if _CACHED_BROWSER is not None:
+        return _CACHED_BROWSER
+
     if IS_MAC:
         app_bins = [
             ("Google Chrome", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
@@ -439,10 +439,12 @@ def find_headless_browser() -> tuple[str | None, str]:
         user_apps = os.path.expanduser("~/Applications")
         for label, full_path in app_bins:
             if os.path.exists(full_path):
-                return full_path, label
+                _CACHED_BROWSER = (full_path, label)
+                return _CACHED_BROWSER
             alt_path = full_path.replace("/Applications", user_apps, 1)
             if os.path.exists(alt_path):
-                return alt_path, label
+                _CACHED_BROWSER = (alt_path, label)
+                return _CACHED_BROWSER
     elif IS_WIN:
         local_app = os.environ.get("LOCALAPPDATA", "")
         win_bins = [
@@ -458,17 +460,20 @@ def find_headless_browser() -> tuple[str | None, str]:
         ]
         for label, full_path in win_bins:
             if full_path and os.path.exists(full_path):
-                return full_path, label
+                _CACHED_BROWSER = (full_path, label)
+                return _CACHED_BROWSER
 
     for cmd in ("google-chrome", "msedge", "chrome", "chromium", "whale"):
         found = shutil.which(cmd)
         if found:
-            return found, cmd
-    return None, ""
+            _CACHED_BROWSER = (found, cmd)
+            return _CACHED_BROWSER
+
+    _CACHED_BROWSER = (None, "")
+    return _CACHED_BROWSER
 
 
 def build_printable_html(payload: dict) -> str:
-    """DOCX 인쇄 양식과 동일한 6열 표 + 31/33줄 A4 HTML 문서 생성"""
     title = html_lib.escape(payload.get("title") or "모의시험")
     subject = html_lib.escape(payload.get("subject") or "연습문제")
     exam_type = html_lib.escape(payload.get("examType") or "사례형")
@@ -631,7 +636,6 @@ def build_printable_html(payload: dict) -> str:
 
 
 def export_to_pdf_via_browser(payload: dict, pdf_path: str) -> tuple[bool, str, str]:
-    """설치된 Chrome / Edge / Whale / Brave 헤드리스로 A4 PDF 생성"""
     browser, label = find_headless_browser()
     if not browser:
         return False, "", "Chrome/Edge/웨일 브라우저 미설치"
@@ -644,8 +648,9 @@ def export_to_pdf_via_browser(payload: dict, pdf_path: str) -> tuple[bool, str, 
             f.write(build_printable_html(payload))
 
         file_uri = Path(tmp_html).as_uri()
+        flags = ("--headless", "--headless=new") if IS_MAC else ("--headless=new", "--headless")
         last_err = ""
-        for headless_flag in ("--headless=new", "--headless"):
+        for headless_flag in flags:
             cmd = [
                 browser,
                 headless_flag,
@@ -660,7 +665,7 @@ def export_to_pdf_via_browser(payload: dict, pdf_path: str) -> tuple[bool, str, 
                 cmd,
                 capture_output=True,
                 text=True,
-                timeout=25,
+                timeout=18,
                 **subproc_extra_kwargs(),
             )
             if os.path.exists(tmp_pdf) and os.path.getsize(tmp_pdf) > 0:
@@ -678,13 +683,6 @@ def export_to_pdf_via_browser(payload: dict, pdf_path: str) -> tuple[bool, str, 
 def export_to_pdf_smart(
     payload: dict, docx_path: str, pdf_path: str, prefer_word: bool = True
 ) -> tuple[bool, str, str]:
-    """
-    운영체제별 최적 PDF 변환 전략:
-    - Windows 최종 저장: 1) MS Word(DOCX 직변환) -> 2) Edge/Chrome/웨일 헤드리스 -> 3) LibreOffice
-    - Windows 1분 자동저장: 1) Edge/Chrome 헤드리스 -> 2) MS Word
-    - macOS 최종 저장: 1) Chrome/Edge/웨일/Brave 헤드리스 -> 2) LibreOffice -> 3) macOS MS Word
-    - macOS 1분 자동저장: 1) Chrome/Edge/웨일/Brave 헤드리스 -> 2) LibreOffice
-    """
     errors = []
 
     if IS_WIN:
@@ -699,19 +697,13 @@ def export_to_pdf_smart(
             return True, f"{label}(동일 양식)", ""
         errors.append(f"Browser: {err}")
 
-        if not prefer_word:
-            ok, err = convert_docx_to_pdf_via_win_word(docx_path, pdf_path)
-            if ok:
-                return True, "Word(DOCX 직변환)", ""
-            errors.append(f"Word: {err}")
-
         ok, err = convert_docx_to_pdf_via_libreoffice(docx_path, pdf_path)
         if ok:
             return True, "LibreOffice", ""
         errors.append(f"LibreOffice: {err}")
         return False, "", " / ".join(errors)
 
-    # macOS / Linux
+    # macOS / Linux: 고속 브라우저 헤드리스 우선 -> LibreOffice -> Mac Word
     ok, label, err = export_to_pdf_via_browser(payload, pdf_path)
     if ok:
         return True, f"{label}(동일 양식)", ""
@@ -767,8 +759,8 @@ class CBTBridge:
         except Exception as e:
             return {"ok": False, "error": str(e)}
 
-    def autosave_all(self, export_payload: dict, full_state: dict):
-        """1분마다 복구파일 + 지정 폴더에 .cbt / .docx / .pdf 동시 자동저장"""
+    def autosave_fast(self, export_payload: dict, full_state: dict):
+        """1분마다 초경량 복구파일 + .cbt 자동저장 (맥북 부하·종료 지연 방지)"""
         now_str = datetime.now().strftime("%H:%M:%S")
         save_dir = self.config.get("saveDir") or DEFAULT_DOWNLOADS_DIR
         os.makedirs(save_dir, exist_ok=True)
@@ -782,13 +774,8 @@ class CBTBridge:
                     stamp = export_payload.get("sessionStamp") or datetime.now().strftime("%Y%m%d_%H%M")
                     base_name = sanitize_filename(f"{export_payload.get('title', '모의시험')}_{stamp}_자동저장")
                     cbt_path = os.path.join(save_dir, f"{base_name}.cbt")
-                    docx_path = os.path.join(save_dir, f"{base_name}.docx")
-                    pdf_path = os.path.join(save_dir, f"{base_name}.pdf")
-
                     with open(cbt_path, "w", encoding="utf-8") as cf:
                         json.dump(full_state, cf, ensure_ascii=False, indent=2)
-                    export_to_docx(export_payload, docx_path)
-                    export_to_pdf_smart(export_payload, docx_path, pdf_path, prefer_word=False)
                 except Exception:
                     pass
 
@@ -805,7 +792,6 @@ class CBTBridge:
             return {"found": False}
 
     def open_saved_answer_file(self):
-        """이전에 저장된 .cbt / .json 답안 파일을 선택해 다시 불러오기"""
         if not self.window:
             return {"ok": False, "error": "창이 준비되지 않았습니다."}
         try:
@@ -864,7 +850,6 @@ class CBTBridge:
 
                 fallback_html = ""
                 if not pdf_ok:
-                    # Chrome/Edge/Word/LibreOffice가 모두 없는 맥북용 인쇄 HTML 비상 생성
                     fallback_html = os.path.join(save_dir, f"{base_name}_인쇄용.html")
                     with open(fallback_html, "w", encoding="utf-8") as hf:
                         hf.write(build_printable_html(export_payload))
@@ -903,8 +888,16 @@ class CBTBridge:
         return self.open_file_in_os(save_dir)
 
     def close_app(self):
-        if self.window:
-            self.window.destroy()
+        """macOS에서 창 종료 시 대기 지연 없이 즉시 종료"""
+        def _fast_exit():
+            try:
+                if self.window:
+                    self.window.destroy()
+            except Exception:
+                pass
+            os._exit(0)
+
+        threading.Timer(0.15, _fast_exit).start()
         return {"ok": True}
 
 
@@ -923,6 +916,7 @@ HTML_CODE = r"""<!DOCTYPE html>
     --border: #cfd8e3;
     --text-main: #0f172a;
     --line-h: 32px;
+    --side-gap: 62px; /* 왼쪽 기호바↔답안칸 간격과 오른쪽 끝 여백 동일 */
   }
 
   * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -1117,103 +1111,105 @@ HTML_CODE = r"""<!DOCTYPE html>
     height: 100%;
   }
 
+  /* 상단바: 폭(높이) 슬림화, 글씨 크기 축소, 수험번호 숫자 굵기 얇게 */
   .top-bar {
-    height: 50px;
+    height: 40px;
     background: var(--navy);
     color: #fff;
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 0 22px;
+    padding: 0 18px;
     flex-shrink: 0;
     z-index: 50;
   }
-  .top-left { display: flex; align-items: baseline; gap: 8px; min-width: 260px; }
-  .exam-no-label { color: #facc15; font-size: 12.5px; font-weight: 700; }
-  .exam-no-val { color: #fff; font-size: 16.5px; font-weight: 700; letter-spacing: 0.3px; }
-  .exam-name-pill { color: #cbd5e1; font-size: 13px; font-weight: 600; margin-left: 6px; }
+  .top-left { display: flex; align-items: baseline; gap: 7px; min-width: 220px; }
+  .exam-no-label { color: #facc15; font-size: 12px; font-weight: 700; }
+  .exam-no-val { color: #fff; font-size: 14px; font-weight: 300; letter-spacing: 0.4px; }
+  .exam-name-pill { color: #cbd5e1; font-size: 12px; font-weight: 400; margin-left: 4px; }
 
   .top-center {
-    font-size: 17px;
-    font-weight: 800;
-    letter-spacing: -0.3px;
+    font-size: 14.5px;
+    font-weight: 700;
+    letter-spacing: -0.2px;
     text-align: center;
   }
 
-  .top-right { display: flex; align-items: center; gap: 10px; min-width: 240px; justify-content: flex-end; }
+  .top-right { display: flex; align-items: center; gap: 8px; min-width: 220px; justify-content: flex-end; }
   .timer-pill {
-    height: 32px;
-    padding: 0 14px;
-    border-radius: 6px;
+    height: 27px;
+    padding: 0 12px;
+    border-radius: 5px;
     background: #fff;
-    color: #0f172a;
-    font-size: 13px;
+    color: #dc2626;
+    font-size: 12.5px;
     font-weight: 700;
     display: inline-flex;
     align-items: center;
-    gap: 6px;
+    gap: 5px;
     cursor: pointer;
     font-variant-numeric: tabular-nums;
   }
-  .timer-pill.warn { background: #fef3c7; color: #b45309; }
+  .timer-pill.warn { background: #fef2f2; color: #dc2626; }
   .timer-pill.danger { background: #fee2e2; color: #b91c1c; }
 
+  /* 작업 공간: 좌측 사이드바(오른쪽 끝 64px) + 좌우 대칭 62px 간격으로 답안지 폭 최대화 */
   .workspace {
     flex: 1;
     position: relative;
     overflow-y: auto;
     overflow-x: auto;
-    padding: 18px 0 84px 82px;
+    padding: 14px var(--side-gap) 74px 64px;
     display: flex;
     justify-content: center;
     align-items: flex-start;
   }
 
-  /* 좌측 사이드 툴바 */
+  /* 좌측 사이드 툴바 (left 12px + width 52px = 오른쪽 끝 64px) */
   .left-sidebar {
     position: fixed;
-    left: 14px;
-    top: 62px;
-    bottom: 58px;
-    width: 58px;
+    left: 12px;
+    top: 50px;
+    bottom: 54px;
+    width: 52px;
     background: #fff;
     border: 1px solid #d8e0ea;
-    border-radius: 10px;
-    box-shadow: 0 3px 12px rgba(15, 23, 42, 0.06);
+    border-radius: 9px;
+    box-shadow: 0 3px 10px rgba(15, 23, 42, 0.06);
     display: flex;
     flex-direction: column;
     justify-content: space-between;
     align-items: center;
-    padding: 12px 0;
+    padding: 10px 0;
     z-index: 60;
   }
   .side-group {
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: 8px;
+    gap: 7px;
     width: 100%;
   }
   .side-btn {
-    width: 44px;
-    height: 42px;
+    width: 40px;
+    height: 38px;
     border: none;
     background: transparent;
-    border-radius: 8px;
+    border-radius: 7px;
     cursor: pointer;
     display: flex;
     align-items: center;
     justify-content: center;
     color: #1e293b;
-    font-size: 14.5px;
+    font-size: 14px;
     font-weight: 700;
     transition: background 0.12s, color 0.12s;
   }
   .side-btn:hover { background: #f1f5f9; }
   .side-btn.active { background: #eff6ff; color: var(--blue-accent); }
   .side-btn svg {
-    width: 22px;
-    height: 22px;
+    width: 21px;
+    height: 21px;
     stroke: currentColor;
     fill: none;
     stroke-width: 2;
@@ -1222,13 +1218,13 @@ HTML_CODE = r"""<!DOCTYPE html>
   }
 
   .progress-pill {
-    width: 46px;
-    height: 24px;
+    width: 42px;
+    height: 22px;
     border: 1.5px solid #2563eb;
     border-radius: 5px;
     background: #eff6ff;
     color: #1d4ed8;
-    font-size: 12px;
+    font-size: 11px;
     font-weight: 800;
     display: flex;
     align-items: center;
@@ -1239,9 +1235,9 @@ HTML_CODE = r"""<!DOCTYPE html>
   /* 정렬 팝업 */
   #align-popover {
     position: fixed;
-    left: 82px;
-    top: 156px;
-    width: 54px;
+    left: 72px;
+    top: 136px;
+    width: 50px;
     background: #fff;
     border: 1px solid #cbd5e1;
     border-radius: 8px;
@@ -1267,9 +1263,9 @@ HTML_CODE = r"""<!DOCTYPE html>
   /* 기호 팝업 */
   #symbol-popover {
     position: fixed;
-    left: 82px;
-    top: 320px;
-    width: 225px;
+    left: 72px;
+    top: 290px;
+    width: 222px;
     background: #fff;
     border: 1px solid #cbd5e1;
     border-radius: 8px;
@@ -1297,19 +1293,20 @@ HTML_CODE = r"""<!DOCTYPE html>
   }
   .sym-btn:hover { background: #eff6ff; color: var(--blue-accent); }
 
-  /* 중앙 답안지 */
+  /* 중앙 답안지: 좌우 대칭 62px 간격 유지하며 가로 폭 최대 확대 */
   .sheet-scale-wrap {
+    width: 100%;
     transform-origin: top center;
     transition: transform 0.12s ease-out;
   }
   .sheet-container {
-    width: 814px;
+    width: 100%;
     display: flex;
     flex-direction: column;
   }
   .sheet-3col-header {
-    margin-left: 72px;
-    width: 742px;
+    margin-left: var(--side-gap);
+    width: calc(100% - var(--side-gap));
     display: grid;
     grid-template-columns: 1fr 1fr 1fr;
     border-radius: 6px 6px 0 0;
@@ -1321,8 +1318,8 @@ HTML_CODE = r"""<!DOCTYPE html>
     background: var(--navy);
     color: #fff;
     text-align: center;
-    padding: 8px 4px;
-    font-size: 13.5px;
+    padding: 7px 4px;
+    font-size: 13px;
     font-weight: 700;
     border-right: 1px solid rgba(255, 255, 255, 0.25);
   }
@@ -1331,8 +1328,8 @@ HTML_CODE = r"""<!DOCTYPE html>
     background: var(--sky-header);
     color: #0b2d56;
     text-align: center;
-    padding: 7px 4px;
-    font-size: 13.5px;
+    padding: 6px 4px;
+    font-size: 13px;
     font-weight: 700;
     border-right: 1px solid #bfdbfe;
     border-bottom: 1px solid #cbd5e1;
@@ -1341,26 +1338,27 @@ HTML_CODE = r"""<!DOCTYPE html>
 
   .sheet-body-wrap {
     position: relative;
-    width: 814px;
+    width: 100%;
     cursor: text;
   }
-  .ruled-grid { width: 814px; pointer-events: none; }
-  .ruled-row { display: flex; height: var(--line-h); align-items: center; }
+  .ruled-grid { width: 100%; pointer-events: none; }
+  .ruled-row { display: flex; width: 100%; height: var(--line-h); align-items: center; }
   .ruled-row.odd-page .row-paper { background: #ffffff; }
   .ruled-row.even-page .row-paper { background: var(--even-page-bg); }
 
   .row-num {
-    width: 72px;
-    padding-right: 12px;
+    width: var(--side-gap);
+    padding-right: 8px;
     text-align: right;
     font-size: 10.5px;
     color: #64748b;
     font-variant-numeric: tabular-nums;
+    white-space: nowrap;
     flex-shrink: 0;
   }
   .row-num.page-label { font-weight: 700; color: #334155; }
   .row-paper {
-    width: 742px;
+    flex: 1;
     height: 100%;
     border-left: 1px solid #cbd5e1;
     border-right: 1px solid #cbd5e1;
@@ -1370,13 +1368,13 @@ HTML_CODE = r"""<!DOCTYPE html>
   #cbt-editor {
     position: absolute;
     top: 0;
-    left: 72px;
-    width: 742px;
+    left: var(--side-gap);
+    width: calc(100% - var(--side-gap));
     min-height: var(--line-h);
     height: auto;
-    padding: 0 16px;
+    padding: 0 18px;
     font-family: 'Apple SD Gothic Neo', 'Malgun Gothic', '맑은 고딕', sans-serif;
-    font-size: 14.5px;
+    font-size: 15px;
     line-height: var(--line-h);
     color: #0f172a;
     outline: none;
@@ -1400,24 +1398,24 @@ HTML_CODE = r"""<!DOCTYPE html>
     left: 0;
     right: 0;
     bottom: 0;
-    height: 48px;
+    height: 46px;
     background: #dce3ec;
     border-top: 1px solid #c5d0de;
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 0 18px;
+    padding: 0 16px;
     z-index: 80;
   }
   .bottom-left-tabs { display: flex; align-items: center; gap: 6px; }
   .q-tab-btn {
-    height: 32px;
-    padding: 0 18px;
+    height: 31px;
+    padding: 0 16px;
     border: 1px solid #b8c4d4;
     border-radius: 5px;
     background: #e9eef5;
     color: #334155;
-    font-size: 13px;
+    font-size: 12.5px;
     font-weight: 700;
     cursor: pointer;
     font-family: inherit;
@@ -1427,8 +1425,8 @@ HTML_CODE = r"""<!DOCTYPE html>
   .bottom-center-info { font-size: 12px; color: #475569; font-weight: 600; }
   .bottom-right-actions { display: flex; align-items: center; gap: 8px; }
   .btn-bottom-navy {
-    height: 32px;
-    padding: 0 16px;
+    height: 31px;
+    padding: 0 15px;
     border: none;
     border-radius: 5px;
     background: var(--navy);
@@ -1442,7 +1440,7 @@ HTML_CODE = r"""<!DOCTYPE html>
 
   #toast {
     position: fixed;
-    bottom: 62px;
+    bottom: 60px;
     left: 50%;
     transform: translateX(-50%);
     background: rgba(15, 23, 42, 0.92);
@@ -1695,7 +1693,7 @@ HTML_CODE = r"""<!DOCTYPE html>
     <div id="bottom-status" class="bottom-center-info">0 / 130줄 (1쪽) · 0자 · 1분마다 자동저장</div>
     <div class="bottom-right-actions">
       <button class="btn-bottom-navy" onclick="openSubmitModal()">답안 저장</button>
-      <button class="btn-secondary" style="height:32px;" onclick="openExitModal()">나가기</button>
+      <button class="btn-secondary" style="height:31px;" onclick="openExitModal()">나가기</button>
     </div>
   </footer>
 </div>
@@ -2114,12 +2112,11 @@ HTML_CODE = r"""<!DOCTYPE html>
     else updateStats();
   });
 
-  // 보안: 단축키·외부 복붙·우클릭 차단 (단, macOS 한/영 전환 Ctrl+Space는 허용)
+  // 보안: 단축키·외부 복붙·우클릭 차단 (단, macOS 한/영 전환 Ctrl+Space 허용)
   window.addEventListener("keydown", (e) => {
     const inExam = document.getElementById("exam-screen").style.display === "flex";
     if (!inExam) return;
 
-    // macOS 한/영 전환 (Ctrl + Space) 허용
     if (e.ctrlKey && !e.metaKey && (e.code === "Space" || e.key === " ")) {
       return;
     }
@@ -2333,7 +2330,7 @@ HTML_CODE = r"""<!DOCTYPE html>
   async function runAutosave() {
     if (!window.pywebview || !window.pywebview.api) return;
     const payload = buildExportPayload();
-    const res = await window.pywebview.api.autosave_all(payload, state);
+    const res = await window.pywebview.api.autosave_fast(payload, state);
     if (res && res.ok) {
       lastAutosaveLabel = `자동저장 완료 (${res.time})`;
       updateStats();
@@ -2413,6 +2410,8 @@ HTML_CODE = r"""<!DOCTYPE html>
   }
 
   async function closeApp() {
+    clearInterval(timerInterval);
+    clearInterval(autosaveInterval);
     if (window.pywebview && window.pywebview.api) {
       await window.pywebview.api.close_app();
     } else {
@@ -2438,6 +2437,11 @@ def main():
         background_color="#eef2f6",
     )
     bridge.attach_window(window)
+
+    def _on_closed():
+        threading.Timer(0.15, os._exit, args=(0,)).start()
+
+    window.events.closed += _on_closed
     webview.start(debug=False)
 
 
