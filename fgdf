@@ -1,0 +1,43 @@
+name: Build CBT App (Windows & macOS)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install dependencies
+        run: pip install pywebview python-docx pyinstaller
+      - name: Build macOS .app
+        run: pyinstaller --onedir --windowed --name "BarExam_CBT" cbt_app.py
+      - name: Zip .app bundle
+        run: |
+          cd dist
+          ditto -c -k --sequesterRsrc --keepParent BarExam_CBT.app BarExam_CBT-macOS.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BarExam_CBT-macOS
+          path: dist/BarExam_CBT-macOS.zip
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install dependencies
+        run: pip install pywebview python-docx pyinstaller
+      - name: Build Windows .exe
+        run: pyinstaller --onefile --noconsole --name "BarExam_CBT" cbt_app.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BarExam_CBT-Windows
+          path: dist/BarExam_CBT.exe
